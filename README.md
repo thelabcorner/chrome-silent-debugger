@@ -6,12 +6,33 @@
 [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4.svg)](https://www.microsoft.com/windows)
 [![Chrome](https://img.shields.io/badge/Google%20Chrome-supported-4285F4.svg)](https://www.google.com/chrome/)
 
-Remove the persistent Chrome debugger info bar from trusted browser-agent workflows.
+Remove Chrome's persistent **"is debugging your browser"** banner from trusted browser-agent workflows.
+
+If Chrome shows a banner such as **"started debugging this browser"** when an agent uses your browser, this project removes that banner.
+
+> [!TIP]
+> **Yes. This removes the bar at the top of Chrome that says an agent "started debugging this browser."**
+
+This tool is useful with OpenCode, Codex, Claude Code, and similar browser agents. These tools can control Chrome through the debugger API.
 
 Chrome Silent Debugger uses Chromium's own `--silent-debugger-extension-api` switch. It does not patch `chrome.exe`. It does not change Chrome DLL files. It does not open a remote-debugging port.
 
 > [!IMPORTANT]
 > This tool removes a Chrome security indicator. Read the [Security model](#security-model) before you install it.
+
+## Easiest install: give this prompt to your agent
+
+You do not need to understand PowerShell or Chrome command-line switches.
+
+Copy the prompt below into your coding agent or desktop agent.
+
+```text
+Install Chrome Silent Debugger from https://github.com/thelabcorner/chrome-silent-debugger on this Windows computer. First inspect the repository and its README. Run the test suite and an install dry run before you change anything. Use the conservative install unless my Chrome launch path requires FullCoverage. Do not patch Chrome binaries. Do not use Force. If Chrome is running, restart it only with the project's safe restart path so my existing tabs and session are restored. Verify that Chrome starts with --silent-debugger-extension-api and that the "is debugging your browser" banner is gone. Report every change you made.
+```
+
+The agent should stop if a safety check fails. It should not force-kill Chrome.
+
+If you prefer to install it yourself, use the [manual install steps](#install).
 
 ## Why this exists
 
@@ -21,7 +42,7 @@ This pattern is not only for browser developers. It is now part of normal agent 
 
 For example, Claude in Chrome declares the `debugger` permission. Anthropic states that this permission lets Claude control the browser when the user asks it to do work. Claude Code can use the same Chrome integration. OpenAI also supports controlled CDP access for browser use. OpenCode browser bridges use the same class of browser control.
 
-When an extension attaches with `chrome.debugger`, Chrome can show a persistent info bar. The info bar appears at the top of the browser window. The bar can stay open for the complete agent task. It uses screen space in every affected window.
+When an extension attaches with `chrome.debugger`, Chrome can show a persistent info bar. Chrome can label it as a debugger banner. Users often see wording such as **"is debugging your browser"** or **"started debugging this browser."** The bar appears at the top of the browser window. The bar can stay open for the complete agent task. It uses screen space in every affected window.
 
 For many agent workflows, the user already made the trust decision. The user installed the integration. The user granted its Chrome permissions. The user then asked the agent to use the browser. A permanent bar can repeat a decision that the user already made.
 
