@@ -1,0 +1,265 @@
+# Chrome Silent Debugger
+
+[![CI](https://github.com/thelabcorner/chrome-silent-debugger/actions/workflows/ci.yml/badge.svg)](https://github.com/thelabcorner/chrome-silent-debugger/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PowerShell](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE.svg)](https://learn.microsoft.com/powershell/)
+[![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4.svg)](https://www.microsoft.com/windows)
+[![Chrome](https://img.shields.io/badge/Google%20Chrome-supported-4285F4.svg)](https://www.google.com/chrome/)
+
+Remove the persistent Chrome debugger info bar from trusted browser-agent workflows.
+
+Chrome Silent Debugger uses Chromium's own `--silent-debugger-extension-api` switch. It does not patch `chrome.exe`. It does not change Chrome DLL files. It does not open a remote-debugging port.
+
+> [!IMPORTANT]
+> This tool removes a Chrome security indicator. Read the [Security model](#security-model) before you install it.
+
+## Why this exists
+
+Browser agents now work inside the browser that you already use. They can use Chrome DevTools Protocol, also called CDP. Chrome extensions can use the `chrome.debugger` API as the transport for this control.
+
+This pattern is not only for browser developers. It is now part of normal agent workflows.
+
+For example, Claude in Chrome declares the `debugger` permission. Anthropic states that this permission lets Claude control the browser when the user asks it to do work. Claude Code can use the same Chrome integration. OpenAI also supports controlled CDP access for browser use. OpenCode browser bridges use the same class of browser control.
+
+When an extension attaches with `chrome.debugger`, Chrome can show a persistent info bar. The info bar appears at the top of the browser window. The bar can stay open for the complete agent task. It uses screen space in every affected window.
+
+For many agent workflows, the user already made the trust decision. The user installed the integration. The user granted its Chrome permissions. The user then asked the agent to use the browser. A permanent bar can repeat a decision that the user already made.
+
+Chrome Silent Debugger gives that user an explicit way to remove the bar.
+
+## What the switch does
+
+Chromium checks for `--silent-debugger-extension-api` when an extension attaches to a debugger target. If the switch is present, Chromium suppresses the debugger warning info bar.
+
+The switch does not grant the `debugger` permission to an extension. The switch does not install an extension. The switch does not attach a debugger. The switch does not start a CDP server. The switch only changes the warning UI for an attachment that the extension can already make.
+
+```mermaid
+flowchart LR
+    A[Trusted browser agent] --> B[Chrome extension]
+    B --> C[chrome.debugger permission]
+    C --> D[Debugger attach request]
+    D --> E{Silent switch active?}
+    E -->|No| F[Chrome shows debugger info bar]
+    E -->|Yes| G[Chrome suppresses the info bar]
+```
+
+## Security model
+
+The additional security risk is narrow, but it is real.
+
+The debugger info bar is a visible signal. It tells you that an extension has attached to a debugger target. This tool removes that signal. If a trusted extension becomes malicious or compromised, this visual warning will not be present. The extension can still use the debugger API.
+
+The tool does not create the debugger capability. Chrome requires an extension to declare the `debugger` permission before it can use `chrome.debugger`. Chrome lists strong permission warnings for this capability. These warnings include access to the page debugger backend and access to data on websites.
+
+Use this tool only when you trust every installed extension that has the `debugger` permission. Review your Chrome extensions before you install the tool. Remove browser-agent extensions that you do not use.
+
+The intended case is an explicit browser-agent workflow. The user installs or enables an agent integration. The user grants the required browser permissions. The user then asks the agent to use the browser. In this case, the persistent info bar can have low information value after the user has made the trust decision.
+
+Do not use this tool on a shared computer when other users can install extensions. Do not use this tool on a managed computer if your organization requires the debugger indicator.
+
+See [SECURITY.md](SECURITY.md) for the complete threat model.
+
+## Safety design
+
+This project uses a conservative default mode.
+
+The default `install` action changes only Chrome shortcuts for the current Windows user. It selects shortcuts whose target is the selected `chrome.exe`. It does not change Chrome app shortcuts. It does not change protocol handlers. It does not change shared shortcuts.
+
+`-FullCoverage` is optional. It can also change the current-user `ChromeHTML` URL handler and the Chrome auto-launch entry. Chrome can rewrite its auto-launch entry after Chrome starts. Use `status` to verify this surface after a Chrome update or restart.
+
+`-MachineScope` is also optional. It can change shared Chrome shortcuts. This option requires an elevated PowerShell session.
+
+Every install uses a write-ahead recovery journal. The tool stores the exact value that existed before each write. It checks the current value again before it writes. If a write fails, it tries to restore every change that it already made.
+
+Uninstall is also drift-safe. It restores a value only when that value still matches the value that this tool installed. If another program changed the value later, uninstall leaves that value alone. `-Force` can override this protection.
+
+The restart action does not force-kill Chrome by default. It asks Chrome windows to close normally. It waits for Chrome to exit. If Chrome does not exit, the action stops and reports the problem. `-Force` is available, but it can lose unsaved browser state.
+
+```mermaid
+flowchart TD
+    A[Discover selected Chrome install] --> B[Build change plan]
+    B --> C[Write recovery journal]
+    C --> D[Check value before write]
+    D --> E[Apply one change]
+    E --> F[Update journal]
+    F --> G{More changes?}
+    G -->|Yes| D
+    G -->|No| H[Mark install complete]
+    E -->|Failure| I[Restore applied changes]
+```
+
+## Requirements
+
+You need Windows 10 or Windows 11. You need Google Chrome. You need Windows PowerShell 5.1 or PowerShell 7 or later.
+
+The tool can auto-detect a standard Google Chrome installation. Use `-ChromePath` for Chrome Beta, Chrome Canary, or a custom install path.
+
+## Install
+
+Clone the repository first. Review the script before you run it.
+
+```powershell
+git clone https://github.com/thelabcorner/chrome-silent-debugger.git
+cd chrome-silent-debugger
+```
+
+Check the current state.
+
+```powershell
+.\ChromeSilentDebugger.ps1 status
+```
+
+Preview the default install. `-WhatIf` does not write any state.
+
+```powershell
+.\ChromeSilentDebugger.ps1 install -WhatIf
+```
+
+Install the conservative mode.
+
+```powershell
+.\ChromeSilentDebugger.ps1 install
+```
+
+Close Chrome and open it again. Or use the optional restart action.
+
+```powershell
+.\ChromeSilentDebugger.ps1 restart
+```
+
+Then check the state again.
+
+```powershell
+.\ChromeSilentDebugger.ps1 status
+```
+
+## Full coverage mode
+
+Use full coverage only when you need the switch on more Windows launch paths.
+
+```powershell
+.\ChromeSilentDebugger.ps1 install -FullCoverage
+```
+
+Full coverage can change these current-user surfaces:
+
+| Surface | Default install | `-FullCoverage` |
+| --- | --- | --- |
+| Chrome taskbar and user shortcuts | Yes | Yes |
+| Chrome app shortcuts | No | No |
+| `ChromeHTML` URL handler | No | Yes |
+| Chrome auto-launch Run entry | No | Yes |
+| Shared desktop and Start Menu shortcuts | No | No |
+
+Add `-MachineScope` if you also want shared shortcuts.
+
+```powershell
+.\ChromeSilentDebugger.ps1 install -FullCoverage -MachineScope
+```
+
+Run this command from an elevated PowerShell session.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `status` | Show the selected Chrome path, active browser state, and discovered launch surfaces. |
+| `install` | Add the silent-debugger switch to the selected launch surfaces. |
+| `uninstall` | Restore values that are still owned by this install. |
+| `restart` | Ask Chrome to close normally, then start it with session restore and the silent-debugger switch. |
+
+Useful options:
+
+| Option | Purpose |
+| --- | --- |
+| `-WhatIf` | Show the requested operation without a write. |
+| `-ChromePath <path>` | Select a specific `chrome.exe`. |
+| `-FullCoverage` | Include the user URL handler and Chrome auto-launch entry. |
+| `-MachineScope` | Include shared Chrome shortcuts. Requires elevation. |
+| `-Force` | Override drift protection during uninstall, or force a stuck restart. Use with care. |
+| `-ShutdownTimeoutSeconds <5..120>` | Set the wait time for a normal Chrome shutdown. |
+
+## Uninstall
+
+Run the normal uninstall first.
+
+```powershell
+.\ChromeSilentDebugger.ps1 uninstall
+```
+
+The tool will not overwrite a launch surface that changed after install. It keeps the recovery journal when it skips a changed surface.
+
+Use force only after you review the warning.
+
+```powershell
+.\ChromeSilentDebugger.ps1 uninstall -Force
+```
+
+## Recovery journal
+
+The journal is in this directory:
+
+```text
+%LOCALAPPDATA%\ChromeSilentDebugger\state.json
+```
+
+The journal contains the exact before and after values for each managed surface. Do not edit this file while an install is active.
+
+## Tests
+
+The test suite has unit tests and isolated Windows integration tests. It does not modify a real Chrome registry key during the test run.
+
+The suite tests flag parsing, command-line parsing, idempotence, shortcut I/O, and registry I/O. It also tests compare-before-write checks, rollback, drift-safe uninstall behavior, the state journal, and `-WhatIf` behavior.
+
+Run the suite with PowerShell 7:
+
+```powershell
+pwsh -NoProfile -File .\tests\Test.ps1
+```
+
+Run the suite with Windows PowerShell 5.1:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test.ps1
+```
+
+CI runs both PowerShell versions on `windows-latest`.
+
+CI also starts Chrome with a new temporary profile. This test verifies that Chrome accepts the switch on the browser process.
+
+The integration test does not use your normal Chrome profile.
+
+For the research and validation record, read [docs/RESEARCH.md](docs/RESEARCH.md).
+
+## Known limits
+
+Chrome can recreate or change shortcuts during an update. Run `status` if the banner returns.
+
+Chrome can also rewrite its auto-launch Run entry. This is why that entry is part of `-FullCoverage` and not the default install.
+
+The first release supports Google Chrome on Windows. The command-line switch exists in Chromium. This project does not yet claim support for Edge, Brave, Vivaldi, or other Chromium browsers.
+
+The tool does not modify Chrome's `Local State` file. Current Chrome versions can remove unknown or expired `chrome://flags` entries during flag sanitization. The tool therefore uses the supported command-line switch directly.
+
+## Technical references
+
+The implementation is based on public Chromium and browser-agent documentation.
+
+- Chromium debugger implementation: <https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/extensions/api/debugger/debugger_api.cc>
+- Chrome `chrome.debugger` API: <https://developer.chrome.com/docs/extensions/reference/api/debugger>
+- Chrome extension permission warnings: <https://developer.chrome.com/docs/extensions/reference/permissions-list>
+- Chromium flag storage design: <https://chromium.googlesource.com/chromium/src/+/refs/heads/main/components/flags_ui/flags_ui_pref_names.cc>
+- OpenAI Codex browser and CDP access: <https://help.openai.com/en/articles/11369540>
+- Claude in Chrome setup and debugger permission: <https://support.claude.com/en/articles/12012173-get-started-with-claude-in-chrome>
+- Claude in Chrome safety guidance: <https://support.claude.com/en/articles/12902428-use-claude-in-chrome-safely>
+- OpenCode Chrome Bridge example: <https://github.com/pmgallardodev/opencode-chrome-bridge>
+
+## Documentation language
+
+This README uses Simplified Technical English principles from ASD-STE100. It uses short instructions, direct verbs, and simple sentence structure.
+
+This project is not affiliated with Google, Chromium, OpenAI, Anthropic, or OpenCode.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [pwsh, powershell]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test with PowerShell 7
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: ./tests/Test.ps1
+
+      - name: Test with Windows PowerShell 5.1
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Test.ps1
+
+      - name: Run safety lint
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $result = Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\.psscriptanalyzer.psd1
+          if ($result) {
+            $result | Format-Table -AutoSize
+            throw 'PSScriptAnalyzer found a safety warning.'
+          }
+
+      - name: Check documentation characters
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -File -Include *.md,*.ps1,*.psm1
+          $bad = $files | Where-Object { (Get-Content $_.FullName -Raw) -match [char]0x2014 }
+          if ($bad) {
+            $bad.FullName | Write-Error
+            throw 'An em dash is not allowed in this repository.'
+          }
+
+  chrome-integration:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Start isolated Chrome with the switch
+        shell: pwsh
+        run: ./tests/Integration.Chrome.ps1

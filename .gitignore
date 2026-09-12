@@ -1,0 +1,15 @@
+# Build artifacts
+*.zip
+*.nupkg
+artifacts/
+coverage/
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local test state
+*.tmp
+*.bak
