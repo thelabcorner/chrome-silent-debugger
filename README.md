@@ -204,12 +204,12 @@ If the tool already has an installed state, **do not reinstall**. Use `repair`, 
 
 The guardian installs two current-user scheduled tasks:
 
-- **Chrome Silent Debugger - Registry Watch** stays active while the user is signed in. It uses Windows registry change notifications to detect rewrites of Chrome's `GoogleChromeAutoLaunch_*` registration promptly, instead of waiting for the next minute-based check.
-- **Chrome Silent Debugger - Auto Repair** runs at sign-in and once per minute as a recovery fallback. It also catches shortcuts and URL handlers that Windows notifications do not cover.
+- **Chrome Silent Debugger - Registry Watch** stays active while the user is signed in. It uses Windows registry change notifications to detect rewrites of Chrome's `GoogleChromeAutoLaunch_*` registration promptly, without continuous polling.
+- **Chrome Silent Debugger - Auto Repair** runs **once per day at 5:30 AM, local Windows time** as a recovery fallback. It also catches shortcuts and URL handlers that Windows notifications do not cover. Missed runs may be performed when the machine next becomes available.
 
 If the watcher stops unexpectedly, the periodic task also checks its state and restarts it. A watcher deliberately disabled in Task Scheduler is left disabled.
 
-Both tasks invoke an installed copy at `%LOCALAPPDATA%\ChromeSilentDebugger\guardian\ChromeSilentDebugger.ps1` and do not depend on the Git checkout. The registry watcher uses one idle PowerShell process while logged in. Neither task closes or launches Chrome.
+Both tasks invoke an installed copy at `%LOCALAPPDATA%\ChromeSilentDebugger\guardian\ChromeSilentDebugger.ps1` and do not depend on the Git checkout. A small Windows Script Host launcher starts PowerShell with its window hidden (instead of a visible console that flashes every run). This requires Windows Script Host/VBScript to be enabled. The registry watcher uses one idle, hidden PowerShell process while logged in. Neither task closes or launches Chrome.
 
 Each run checks the existing managed launch surfaces and repairs drift **only if needed**. It recognizes regenerated `GoogleChromeAutoLaunch_*` value names, preserves Chrome's other launch arguments, updates the rollback journal to the current unmodified command, and refuses to touch launch commands that target a different executable. It never creates a missing Chrome autorun entry and never forcibly restarts a running browser.
 
@@ -232,7 +232,7 @@ Before a full uninstall, remove the guardian first. This stops and unregisters b
 | `uninstall` | Restore values that are still owned by this install. |
 | `restart` | Ask Chrome to close normally, then start it with session restore and the silent-debugger switch. |
 | `repair` | Reconcile installed launch surfaces that Chrome has overwritten; can be previewed with `-WhatIf`. |
-| `guardian-install` | Register auto-repair at sign-in and once per minute; repair immediately. |
+| `guardian-install` | Register hidden watcher at sign-in and windowless daily 5:30 AM repair; repair immediately. |
 | `guardian-remove` | Unregister the repair task and remove its installed copy of the script. |
 
 Useful options:

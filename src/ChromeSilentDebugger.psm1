@@ -584,6 +584,32 @@ function Get-CsdGuardianWatcherTask {
     return Get-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -ErrorAction SilentlyContinue
 }
 function Get-CsdGuardianEntryPath { return Join-Path (Get-CsdStateDir) 'guardian\ChromeSilentDebugger.ps1' }
+function Get-CsdGuardianLauncherPath { return Join-Path (Get-CsdStateDir) 'guardian\ChromeSilentDebuggerLauncher.vbs' }
+
+function New-CsdGuardianHiddenAction {
+    param([ValidateSet('repair', 'watch')][string]$Mode)
+    $hostExe = Join-Path $env:WINDIR 'System32\wscript.exe'
+    return New-ScheduledTaskAction -Execute $hostExe -Argument ('//B //Nologo "' + (Get-CsdGuardianLauncherPath) + '" ' + $Mode)
+}
+
+function New-CsdGuardianDailyTrigger {
+    return New-ScheduledTaskTrigger -Daily -At ([DateTime]::Today.AddHours(5).AddMinutes(30))
+}
+
+function Test-CsdGuardianTaskOwned {
+    param($Task, [ValidateSet('repair', 'watch')][string]$Mode)
+    if ($null -eq $Task) { return $false }
+    $entry = Get-CsdGuardianEntryPath
+    $launcher = Get-CsdGuardianLauncherPath
+    foreach ($a in @($Task.Actions)) {
+        $exe = [IO.Path]::GetFileName([string]$a.Execute)
+        $args = [string]$a.Arguments
+        # Accept our earlier interactive task only for a safe in-place upgrade.
+        if ($exe -ieq 'powershell.exe' -and $args -like "*-File `"$entry`" $Mode") { return $true }
+        if ($exe -ieq 'wscript.exe' -and $args -like "*`"$launcher`" $Mode") { return $true }
+    }
+    return $false
+}
 
 function Ensure-CsdRegistryWatcher {
     # A failed watcher must not remain down after Task Scheduler exhausts its
@@ -591,8 +617,7 @@ function Ensure-CsdRegistryWatcher {
     # watchdog; it never restarts a task deliberately disabled by the user.
     $task = Get-CsdGuardianWatcherTask
     if ($null -eq $task -or $task.State -ne 'Ready') { return }
-    $entry = Get-CsdGuardianEntryPath
-    if (-not (@($task.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" })) {
+    if (-not (Test-CsdGuardianTaskOwned -Task $task -Mode watch)) {
         Write-Warning 'Registry watcher task ownership mismatch; refusing to start it.'
         return
     }
@@ -601,10 +626,10 @@ function Ensure-CsdRegistryWatcher {
 }
 
 # Chrome's EnableBackgroundStartAtLogin() rewrites the GoogleChromeAutoLaunch_*
-# Run value. A minute-based repair can lose the race with the first launch. The
+# Run value. A scheduled daily repair can lose the race with the first launch. The
 # registry watcher re-arms a native notification before checking for drift, so
 # an update-time rewrite can be corrected without waiting for the next poll.
-# Periodic repair remains a crash/login-order fallback, not a timing guarantee.
+# Daily repair remains a crash/login-order fallback, not a timing guarantee.
 function Initialize-CsdRegistryNotifier {
     if ('CsdRegistryNotifier' -as [type]) { return }
     Add-Type -TypeDefinition @'
@@ -672,21 +697,21 @@ function Watch-CsdChromeAutorun {
 function Install-CsdGuardian {
     param([string]$ChromePath)
     if (-not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) { throw 'Windows Task Scheduler commands are unavailable.' }
+    if (-not (Get-Command wscript.exe -ErrorAction SilentlyContinue)) { throw 'Windows Script Host is required for windowless guardian tasks.' }
     $state = Get-CsdState
     if ($null -eq $state -or $state.Phase -notin @('Installed', 'Repairing')) { throw 'Install Chrome Silent Debugger with -FullCoverage before enabling automatic repair.' }
     if (-not [bool]$state.FullCoverage) { throw 'The installed state does not cover Chrome autorun. Reinstall with -FullCoverage before enabling the guardian.' }
     Repair-Csd -ChromePath $ChromePath
 
     $entry = Get-CsdGuardianEntryPath
+    $launcher = Get-CsdGuardianLauncherPath
     $existing = Get-CsdGuardianTask
     $existingWatcher = Get-CsdGuardianWatcherTask
     if ($existing) {
-        $owned = @($existing.Actions) | Where-Object { $_.Arguments -like "*$entry*" }
-        if (-not $owned) { throw 'Refusing to replace an unrelated scheduled task with the guardian name.' }
+        if (-not (Test-CsdGuardianTaskOwned -Task $existing -Mode repair)) { throw 'Refusing to replace an unrelated scheduled task with the guardian name.' }
     }
     if ($existingWatcher) {
-        $owned = @($existingWatcher.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" }
-        if (-not $owned) { throw 'Refusing to replace an unrelated registry watcher task.' }
+        if (-not (Test-CsdGuardianTaskOwned -Task $existingWatcher -Mode watch)) { throw 'Refusing to replace an unrelated registry watcher task.' }
         if ($existingWatcher.State -eq 'Running') {
             Stop-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName)
         }
@@ -696,36 +721,37 @@ function Install-CsdGuardian {
     New-Item -ItemType Directory -Path (Join-Path $dir 'src') -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $src 'ChromeSilentDebugger.ps1') -Destination $entry -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ChromeSilentDebugger.psm1') -Destination (Join-Path $dir 'src\ChromeSilentDebugger.psm1') -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ChromeSilentDebuggerLauncher.vbs') -Destination $launcher -Force
 
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $powershell = Join-Path $PSHOME 'powershell.exe'
-    $action = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $entry + '" repair')
-    $watchAction = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $entry + '" watch')
-    $triggers = @(
-        (New-ScheduledTaskTrigger -AtLogOn -User $user),
-        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650))
-    )
+    # wscript.exe is a GUI-subsystem process: it starts PowerShell with SW_HIDE
+    # without showing the initial console window even for a single frame.
+    $action = New-CsdGuardianHiddenAction -Mode repair
+    $watchAction = New-CsdGuardianHiddenAction -Mode watch
+    # The watcher handles updates immediately; fallback reconciliation need
+    # only run once daily, during typical sleeping hours (local Windows time).
+    $triggers = @(New-CsdGuardianDailyTrigger)
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName (Get-CsdGuardianTaskName) -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Description 'Reapply silent Chrome debugging launch flags after Chrome rewrites startup entries. Does not restart browsers.' -Force | Out-Null
+    Enable-ScheduledTask -TaskName (Get-CsdGuardianTaskName) | Out-Null
     $watchSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -Action $watchAction -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -Principal $principal -Settings $watchSettings -Description 'Event-driven Chrome autorun registry change monitor. Never closes or relaunches Chrome.' -Force | Out-Null
+    Enable-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) | Out-Null
     Start-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName)
-    Write-Host 'Chrome launch repair enabled (event-driven registry watcher plus one-minute recovery check; no browser restarts).'
+    Write-Host 'Chrome launch repair enabled (windowless registry watcher plus daily 05:30 local-time recovery check; no browser restarts).'
 }
 
 function Remove-CsdGuardian {
     $watcher = Get-CsdGuardianWatcherTask
     if ($watcher) {
-        $entry = Get-CsdGuardianEntryPath
-        if (-not (@($watcher.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" })) { throw 'Registry watcher task is owned by another process. Refusing to remove it.' }
+        if (-not (Test-CsdGuardianTaskOwned -Task $watcher -Mode watch)) { throw 'Registry watcher task is owned by another process. Refusing to remove it.' }
         Stop-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -Confirm:$false
     }
     $existing = Get-CsdGuardianTask
     if ($existing) {
-        $entry = Get-CsdGuardianEntryPath
-        if (-not (@($existing.Actions) | Where-Object { $_.Arguments -like "*$entry*" })) { throw 'Guardian task name is owned by another task. Refusing to remove it.' }
+        if (-not (Test-CsdGuardianTaskOwned -Task $existing -Mode repair)) { throw 'Guardian task name is owned by another task. Refusing to remove it.' }
         Unregister-ScheduledTask -TaskName (Get-CsdGuardianTaskName) -Confirm:$false
     }
     $dir = Split-Path -Parent (Get-CsdGuardianEntryPath)
@@ -878,6 +904,9 @@ if ($env:CSD_TEST_EXPORT_INTERNALS -eq '1') {
         'Initialize-CsdRegistryNotifier'
         'Register-CsdRegistryChange'
         'Test-CsdChromeAutorunDrift'
+        'Test-CsdGuardianTaskOwned'
+        'New-CsdGuardianHiddenAction'
+        'New-CsdGuardianDailyTrigger'
     )
 }
 

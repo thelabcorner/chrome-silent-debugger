@@ -41,6 +41,31 @@ function Test-Throws([string]$Name, [scriptblock]$Body) {
 Write-Host "PowerShell $($PSVersionTable.PSVersion) on $([Environment]::OSVersion.VersionString)"
 Write-Host ''
 
+# Guard against a recurring visible console, overly frequent fallback runs,
+# and accidental replacement of unrelated Windows scheduled tasks.
+$guardianModule = Get-Module ChromeSilentDebugger
+$ownedLegacy = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'; Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + [string]$guardianModule.Invoke({ Get-CsdGuardianEntryPath }) + '" repair' }) }
+$ownedHidden = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'C:\Windows\System32\wscript.exe'; Arguments = '//B //Nologo "' + [string]$guardianModule.Invoke({ Get-CsdGuardianLauncherPath }) + '" watch' }) }
+$unowned = [pscustomobject]@{ Actions = @([pscustomobject]@{ Execute = 'powershell.exe'; Arguments = '-File "C:\Elsewhere\script.ps1" repair' }) }
+Test-True 'guardian: recognizes old repair task for migration' (Test-CsdGuardianTaskOwned $ownedLegacy repair)
+Test-True 'guardian: recognizes windowless watcher' (Test-CsdGuardianTaskOwned $ownedHidden watch)
+Test-False 'guardian: rejects unrelated task' (Test-CsdGuardianTaskOwned $unowned repair)
+Test-False 'guardian: mode mismatch is rejected' (Test-CsdGuardianTaskOwned $ownedHidden repair)
+$hiddenRepair = New-CsdGuardianHiddenAction -Mode repair
+Test-Equal 'guardian: repair executes GUI-subsystem launcher' ([IO.Path]::GetFileName($hiddenRepair.Execute)) 'wscript.exe'
+Test-True 'guardian: repair launcher has correct ownership' (Test-CsdGuardianTaskOwned ([pscustomobject]@{ Actions = @($hiddenRepair) }) repair)
+$dailyTrigger = New-CsdGuardianDailyTrigger
+Test-Equal 'guardian: fallback is daily, not repeated per minute' $dailyTrigger.CimClass.CimClassName 'MSFT_TaskDailyTrigger'
+Test-Equal 'guardian: fallback runs every day' ([int]$dailyTrigger.DaysInterval) 1
+Test-Equal 'guardian: daily trigger begins at 05:30 local time' ([DateTimeOffset]::Parse([string]$dailyTrigger.StartBoundary).ToLocalTime().ToString('HH:mm')) '05:30'
+Test-True 'guardian: fallback has no repetition interval' ($null -eq $dailyTrigger.Repetition)
+$launcherScript = Join-Path $repo 'src\ChromeSilentDebuggerLauncher.vbs'
+Test-True 'guardian: windowless launcher is packaged' (Test-Path -LiteralPath $launcherScript)
+if (Get-Command cscript.exe -ErrorAction SilentlyContinue) {
+    & cscript.exe //B //Nologo $launcherScript invalid-mode | Out-Null
+    Test-Equal 'guardian: launcher rejects invalid mode without opening PowerShell' $LASTEXITCODE 2
+}
+
 # Flag detection and idempotence.
 Test-False 'flag: null' (Test-CsdFlagPresent $null)
 Test-False 'flag: empty' (Test-CsdFlagPresent '')
