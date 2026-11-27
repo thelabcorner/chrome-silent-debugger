@@ -1,7 +1,7 @@
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('status', 'install', 'uninstall', 'restart')]
+    [ValidateSet('status', 'install', 'uninstall', 'restart', 'repair', 'watch', 'guardian-install', 'guardian-remove')]
     [string]$Action = 'status',
 
     [string]$ChromePath,
@@ -28,5 +28,3 @@ try {
     Write-Error $_
     exit 1
 }
-
-

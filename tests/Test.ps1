@@ -49,6 +49,10 @@ Test-True 'flag: after another arg' (Test-CsdFlagPresent '--foo --silent-debugge
 Test-True 'flag: value form' (Test-CsdFlagPresent '--silent-debugger-extension-api=true')
 Test-False 'flag: prefix is not enough' (Test-CsdFlagPresent '--silent-debugger-extension-api-extra')
 Test-False 'flag: embedded text is not enough' (Test-CsdFlagPresent 'x--silent-debugger-extension-api')
+Test-False 'process: regular Chrome remains restart target' (Test-CsdAutomationChromeCommand '"C:\Program Files\Google\Chrome\Application\chrome.exe" --no-startup-window /prefetch:5')
+Test-True 'process: Playwright headless Chrome excluded' (Test-CsdAutomationChromeCommand 'chrome.exe --headless --remote-debugging-pipe --user-data-dir=C:\Temp\playwright')
+Test-True 'process: remote-debugging-pipe Chrome excluded' (Test-CsdAutomationChromeCommand 'chrome.exe --remote-debugging-pipe --user-data-dir=C:\Temp\automation')
+Test-False 'process: lookalike headless text is not a switch' (Test-CsdAutomationChromeCommand 'chrome.exe --headless-extra')
 Test-Equal 'args: empty receives flag' (Add-CsdFlagToArgs '') '--silent-debugger-extension-api'
 Test-Equal 'args: preserve existing args' (Add-CsdFlagToArgs '--profile-directory="Profile 1"') '--profile-directory="Profile 1" --silent-debugger-extension-api'
 Test-Equal 'args: idempotent' (Add-CsdFlagToArgs '--foo --silent-debugger-extension-api') '--foo --silent-debugger-extension-api'
@@ -163,6 +167,35 @@ Test-Throws 'command: exe suffix lookalike rejected' { Add-CsdFlagToCommand '"C:
 Test-False 'shortcut: app-like text in value is not switch' (Test-CsdAppShortcutArgs '--name=my--app-id-text')
 Test-True 'shortcut: spaced app switch' (Test-CsdAppShortcutArgs '--app https://example.com')
 
+# Event-driven update detection. Exercise actual Windows registry change
+# notifications without touching Chrome's own Run key or browser processes.
+$watchKeyName = 'Software\ChromeSilentDebugger.Tests\' + [guid]::NewGuid().ToString('N')
+$watchModule = Get-Module ChromeSilentDebugger
+$originalWatchRunKey = [string]$watchModule.Invoke({ $script:RunKey })
+$watchKey = $null
+$watchSignal = $null
+try {
+    $watchKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($watchKeyName)
+    $watchSignal = New-Object System.Threading.AutoResetEvent($false)
+    Register-CsdRegistryChange -Key $watchKey -Signal $watchSignal
+    Test-False 'watch: no notification before mutation' $watchSignal.WaitOne(0)
+    Set-CsdRegValue -Hive CurrentUser -SubKey $watchKeyName -Name 'GoogleChromeAutoLaunch_Unit' -Value '"C:\Chrome\chrome.exe" --no-startup-window' -Kind String
+    Test-True 'watch: event fires for new autorun' $watchSignal.WaitOne(1000)
+    Register-CsdRegistryChange -Key $watchKey -Signal $watchSignal
+    Set-CsdRegValue -Hive CurrentUser -SubKey $watchKeyName -Name 'GoogleChromeAutoLaunch_Unit' -Value '"C:\Chrome\chrome.exe" --silent-debugger-extension-api --no-startup-window' -Kind String
+    Test-True 'watch: rearmed notification detects overwrite' $watchSignal.WaitOne(1000)
+    $watchModule.Invoke({ param($k) $script:RunKey = $k }, $watchKeyName) | Out-Null
+    Test-False 'watch: flagged command is healthy' (Test-CsdChromeAutorunDrift 'C:\Chrome\chrome.exe')
+    Set-CsdRegValue -Hive CurrentUser -SubKey $watchKeyName -Name 'GoogleChromeAutoLaunch_Unit' -Value '"C:\Chrome\chrome.exe" --no-startup-window' -Kind String
+    Test-True 'watch: dropped flag is drift' (Test-CsdChromeAutorunDrift 'C:\Chrome\chrome.exe')
+    Test-False 'watch: other Chrome path ignored' (Test-CsdChromeAutorunDrift 'C:\Other\chrome.exe')
+} finally {
+    $watchModule.Invoke({ param($k) $script:RunKey = $k }, $originalWatchRunKey) | Out-Null
+    if ($watchSignal) { $watchSignal.Dispose() }
+    if ($watchKey) { $watchKey.Dispose() }
+    Remove-Item -LiteralPath ("Registry::HKEY_CURRENT_USER\$watchKeyName") -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 $preKey = 'Software\ChromeSilentDebugger.Tests\' + [guid]::NewGuid().ToString('N')
 try {
     Set-CsdRegValue -Hive CurrentUser -SubKey $preKey -Name 'P' -Value 'original' -Kind String
@@ -196,6 +229,69 @@ try {
 } finally {
     $env:LOCALAPPDATA = $oldLocal2
     Remove-Item -LiteralPath $whatIfTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Full repair lifecycle against an isolated HKCU test key and fake chrome.exe.
+# Regression: a Chrome update replaces the managed autorun command; the
+# recurring guardian must rebase the journal, not demand an uninstall.
+$repairRoot = Join-Path ([IO.Path]::GetTempPath()) ('ChromeSilentDebugger.Repair.' + [guid]::NewGuid().ToString('N'))
+$repairKey = 'Software\ChromeSilentDebugger.Tests\' + [guid]::NewGuid().ToString('N')
+$repairModule = Get-Module ChromeSilentDebugger
+$originalRunKey = [string]$repairModule.Invoke({ $script:RunKey })
+$originalLocalAppData = $env:LOCALAPPDATA
+New-Item -ItemType Directory -Force -Path $repairRoot | Out-Null
+try {
+    $env:LOCALAPPDATA = $repairRoot
+    $repairModule.Invoke({ param($key) $script:RunKey = $key }, $repairKey) | Out-Null
+    $fakeChrome = Join-Path $repairRoot 'chrome.exe'
+    [IO.File]::WriteAllBytes($fakeChrome, [byte[]]@(0))
+    $name = 'GoogleChromeAutoLaunch_RepairTest'
+    $original = '"' + $fakeChrome + '" --no-startup-window /prefetch:5'
+    $flagged = Add-CsdFlagToCommand $original
+    $managed = New-CsdMutation -Type RegistryValue -Path $repairKey -Name $name -BeforeExists $true -BeforeValue $original -BeforeKind String -AfterValue $flagged -TargetPath $fakeChrome
+    $managed.Applied = $true
+    Save-CsdState ([pscustomobject]@{
+        SchemaVersion = 1; Phase = 'Installed'; ChromePath = $fakeChrome
+        MachineScope = $false; FullCoverage = $true; Mutations = @($managed)
+    })
+    # First simulate the exact regression that happened on this computer.
+    Set-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name -Value $original -Kind String
+    Repair-Csd -ChromePath $fakeChrome
+    Test-Equal 'repair: restores autorun flag' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name).Value $flagged
+    Test-Equal 'repair: no duplicate state' @( (Get-CsdState).Mutations ).Count 1
+    Repair-Csd -ChromePath $fakeChrome
+    Test-Equal 'repair: repeated check idempotent' @( (Get-CsdState).Mutations ).Count 1
+
+    # New arguments added by Chrome must be preserved and become the new
+    # rollback baseline after repair.
+    $upgraded = '"' + $fakeChrome + '" --no-startup-window /prefetch:5 --new-chrome-arg'
+    Set-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name -Value $upgraded -Kind String
+    Repair-Csd -ChromePath $fakeChrome
+    Test-Equal 'repair: preserves updated Chrome arguments' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name).Value (Add-CsdFlagToCommand $upgraded)
+    Test-Equal 'repair: rebases uninstall baseline' (Get-CsdState).Mutations[0].BeforeValue $upgraded
+
+    $newName = 'GoogleChromeAutoLaunch_NewChromeId'
+    $otherName = 'GoogleChromeAutoLaunch_Unrelated'
+    Set-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $newName -Value $original -Kind String
+    Set-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $otherName -Value '"C:\Windows\notepad.exe" --no-startup-window' -Kind String
+    Repair-Csd -ChromePath $fakeChrome -WhatIf | Out-Null
+    Test-Equal 'repair: dry run does not mutate' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $newName).Value $original
+    Repair-Csd -ChromePath $fakeChrome
+    Test-Equal 'repair: detects renamed autorun value' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $newName).Value $flagged
+    Test-Equal 'repair: journals additional autorun value' @( (Get-CsdState).Mutations ).Count 2
+    Test-Equal 'repair: leaves unrelated executable alone' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $otherName).Value '"C:\Windows\notepad.exe" --no-startup-window'
+
+    Remove-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name
+    Repair-Csd -ChromePath $fakeChrome
+    Test-False 'repair: does not recreate removed autorun' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name).Exists
+    Test-Equal 'repair: pending journal clean' (Get-CsdState).Phase 'Installed'
+    Test-True 'uninstall: vanished managed autorun is benign' (Restore-CsdMutation (Get-CsdState).Mutations[0])
+    Test-False 'uninstall: obsolete autorun not resurrected' (Get-CsdRegValue -Hive CurrentUser -SubKey $repairKey -Name $name).Exists
+} finally {
+    $repairModule.Invoke({ param($key) $script:RunKey = $key }, $originalRunKey) | Out-Null
+    $env:LOCALAPPDATA = $originalLocalAppData
+    Remove-Item -LiteralPath ("Registry::HKEY_CURRENT_USER\$repairKey") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $repairRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 Write-Host ''
 Write-Host "Result: $script:Passed passed, $script:Failed failed"

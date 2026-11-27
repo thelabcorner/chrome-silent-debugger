@@ -446,6 +446,10 @@ function Get-CsdCurrentMutationValue {
 function Restore-CsdMutation {
     param($M, [switch]$Force)
     $cur = Get-CsdCurrentMutationValue $M
+    # Chrome may delete and replace an autorun registration with a different
+    # name during an upgrade. A vanished surface needs no restoration and must
+    # not make a normal uninstall fail or recreate a now-obsolete autorun key.
+    if (-not $cur.Exists) { return $true }
     if ((-not $cur.Exists -or $cur.Value -cne [string]$M.AfterValue) -and -not $Force) { Write-Warning "Skipped a launch surface that changed after install: $($M.Path) $($M.Name)"; return $false }
     switch ($M.Type) {
         'Shortcut' { if (-not $cur.Exists) { return $false }; Set-CsdShortcutArgs -Path $M.Path -Arguments ([string]$M.BeforeValue) }
@@ -488,6 +492,9 @@ function Install-Csd {
 
 function Uninstall-Csd {
     param([switch]$Force)
+    if ((Get-CsdGuardianTask) -or (Get-CsdGuardianWatcherTask)) {
+        throw 'The repair guardian is still enabled. Run guardian-remove before uninstalling.'
+    }
     $state = Get-CsdState
     if ($null -eq $state) { Write-Host 'No managed installation was found.'; return }
     if ($state.PSObject.Properties.Name -contains 'MachineScope' -and [bool]$state.MachineScope -and -not (Test-CsdAdmin)) { throw 'This install changed shared shortcuts. Run uninstall from an elevated PowerShell session.' }
@@ -498,6 +505,232 @@ function Uninstall-Csd {
     }
     if ($skipped -eq 0 -or $Force) { Remove-Item -LiteralPath (Get-CsdStatePath) -Force -ErrorAction SilentlyContinue }else { $state.Phase = 'PartialUninstall'; Save-CsdState $state }
     Write-Host "Restored $restored surface(s). Skipped $skipped surface(s)."
+}
+
+# Chrome can regenerate shortcuts and its GoogleChromeAutoLaunch_* registration
+# after an upgrade. Installation is a snapshot; repair reconciles the currently
+# present, verified Chrome launch surfaces against that snapshot. No missing
+# auto-launch entries are created, and unrelated executables are never edited.
+function Find-CsdMutationIndex {
+    param([object[]]$Mutations, $Candidate)
+    for ($i = 0; $i -lt $Mutations.Count; $i++) {
+        $m = $Mutations[$i]
+        if ($m.Type -ceq $Candidate.Type -and $m.Path -ieq $Candidate.Path -and $m.Name -ieq $Candidate.Name) { return $i }
+    }
+    return -1
+}
+
+function Repair-Csd {
+    param([string]$ChromePath, [switch]$WhatIf)
+    $state = Get-CsdState
+    if ($null -eq $state) { throw 'No managed installation exists. Install with -FullCoverage first.' }
+    if ($state.Phase -notin @('Installed', 'Repairing')) { throw "Cannot repair state in phase '$($state.Phase)'." }
+    if (-not (Test-CsdSamePath $state.ChromePath $ChromePath)) { throw 'The managed installation belongs to a different Chrome executable.' }
+    if ([bool]$state.MachineScope -and -not (Test-CsdAdmin)) { throw 'Machine-scope repairs require an elevated session.' }
+
+    $plan = @(New-CsdPlan -ChromePath $ChromePath -MachineScope:([bool]$state.MachineScope) -FullCoverage:([bool]$state.FullCoverage))
+    if ($WhatIf) {
+        Write-Host "Repair would update $($plan.Count) launch surface(s)."
+        if ($plan.Count) { $plan | Select-Object Type, Name, Path | Format-Table -AutoSize }
+        return
+    }
+
+    # An interrupted repair may have written its switch but not the final
+    # Applied bit. Reconcile the journal before scanning for new drift.
+    $changedJournal = $false
+    foreach ($m in $state.Mutations) {
+        if ([bool]$m.Applied) { continue }
+        $cur = Get-CsdCurrentMutationValue $m
+        if ($cur.Exists -and $cur.Value -ceq [string]$m.AfterValue) {
+            $m.Applied = $true
+            $changedJournal = $true
+        }
+    }
+    if ($plan.Count -eq 0 -and $state.Phase -eq 'Installed' -and -not $changedJournal) { return }
+
+    $state.Phase = 'Repairing'
+    Save-CsdState $state
+    $repaired = 0
+    foreach ($candidate in $plan) {
+        $index = Find-CsdMutationIndex -Mutations @($state.Mutations) -Candidate $candidate
+        $candidate.Applied = $false
+        if ($index -ge 0) {
+            # Rebase the original unflagged command to Chrome's new arguments.
+            # A later uninstall then restores the CURRENT natural command,
+            # rather than an obsolete command captured before the upgrade.
+            $state.Mutations[$index] = $candidate
+        } else {
+            $state.Mutations = @($state.Mutations) + @($candidate)
+        }
+        Save-CsdState $state  # write-ahead: never mutate before journaling
+        Set-CsdMutation $candidate
+        $candidate.Applied = $true
+        Save-CsdState $state
+        $repaired++
+    }
+    $state.Phase = 'Installed'
+    Save-CsdState $state
+    if ($repaired) { Write-Host "Repaired $repaired Chrome launch surface(s). Chrome must restart to pick up the switch if already running without it." }
+}
+
+function Get-CsdGuardianTaskName { return 'Chrome Silent Debugger - Auto Repair' }
+function Get-CsdGuardianWatcherTaskName { return 'Chrome Silent Debugger - Registry Watch' }
+function Get-CsdGuardianTask {
+    if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return $null }
+    return Get-ScheduledTask -TaskName (Get-CsdGuardianTaskName) -ErrorAction SilentlyContinue
+}
+function Get-CsdGuardianWatcherTask {
+    if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) { return $null }
+    return Get-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -ErrorAction SilentlyContinue
+}
+function Get-CsdGuardianEntryPath { return Join-Path (Get-CsdStateDir) 'guardian\ChromeSilentDebugger.ps1' }
+
+function Ensure-CsdRegistryWatcher {
+    # A failed watcher must not remain down after Task Scheduler exhausts its
+    # built-in restart attempts. The existing periodic repair task is a cheap
+    # watchdog; it never restarts a task deliberately disabled by the user.
+    $task = Get-CsdGuardianWatcherTask
+    if ($null -eq $task -or $task.State -ne 'Ready') { return }
+    $entry = Get-CsdGuardianEntryPath
+    if (-not (@($task.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" })) {
+        Write-Warning 'Registry watcher task ownership mismatch; refusing to start it.'
+        return
+    }
+    try { Start-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) }
+    catch { Write-Warning "Could not restart registry watcher: $($_.Exception.Message)" }
+}
+
+# Chrome's EnableBackgroundStartAtLogin() rewrites the GoogleChromeAutoLaunch_*
+# Run value. A minute-based repair can lose the race with the first launch. The
+# registry watcher re-arms a native notification before checking for drift, so
+# an update-time rewrite can be corrected without waiting for the next poll.
+# Periodic repair remains a crash/login-order fallback, not a timing guarantee.
+function Initialize-CsdRegistryNotifier {
+    if ('CsdRegistryNotifier' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class CsdRegistryNotifier {
+    [DllImport("advapi32.dll", SetLastError = true)]
+    public static extern int RegNotifyChangeKeyValue(SafeRegistryHandle key, bool subtree, int filter, IntPtr signal, bool asynchronous);
+}
+'@
+}
+
+function Register-CsdRegistryChange {
+    param(
+        [Parameter(Mandatory)][Microsoft.Win32.RegistryKey]$Key,
+        [Parameter(Mandatory)][System.Threading.EventWaitHandle]$Signal
+    )
+    Initialize-CsdRegistryNotifier
+    # REG_NOTIFY_CHANGE_LAST_SET = 0x00000004; this also covers new values.
+    $status = [CsdRegistryNotifier]::RegNotifyChangeKeyValue(
+        $Key.Handle, $false, 4, $Signal.SafeWaitHandle.DangerousGetHandle(), $true
+    )
+    if ($status -ne 0) { throw "Registry notification registration failed (Win32 $status)." }
+}
+
+function Test-CsdChromeAutorunDrift {
+    param([Parameter(Mandatory)][string]$ChromePath)
+    foreach ($entry in (Get-CsdRunEntries)) {
+        if (Test-CsdFlagPresent $entry.Value) { continue }
+        $parts = Split-CsdExeCommand $entry.Value
+        if ($null -ne $parts -and (Test-CsdSamePath $parts.Exe $ChromePath)) { return $true }
+    }
+    return $false
+}
+
+function Watch-CsdChromeAutorun {
+    param([Parameter(Mandatory)][string]$ChromePath)
+    $state = Get-CsdState
+    if ($null -eq $state -or $state.Phase -notin @('Installed', 'Repairing') -or -not [bool]$state.FullCoverage) {
+        throw 'Install Chrome Silent Debugger with -FullCoverage before watching Chrome autorun.'
+    }
+    if (-not (Test-CsdSamePath $state.ChromePath $ChromePath)) { throw 'Managed Chrome path mismatch.' }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:RunKey, $false)
+    if ($null -eq $key) { throw 'Windows current-user Run registry key is unavailable.' }
+    $signal = New-Object System.Threading.AutoResetEvent($false)
+    try {
+        while ($true) {
+            # Arm BEFORE inspecting the values. No mutation between inspection
+            # and the next event registration can be silently missed.
+            Register-CsdRegistryChange -Key $key -Signal $signal
+            if (Test-CsdChromeAutorunDrift -ChromePath $ChromePath) {
+                Repair-Csd -ChromePath $ChromePath
+            }
+            # A bounded wait also checks that the watcher is still viable;
+            # Task Scheduler automatically restarts it after an error.
+            [void]$signal.WaitOne(30000)
+        }
+    } finally {
+        $signal.Dispose()
+        $key.Dispose()
+    }
+}
+
+function Install-CsdGuardian {
+    param([string]$ChromePath)
+    if (-not (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue)) { throw 'Windows Task Scheduler commands are unavailable.' }
+    $state = Get-CsdState
+    if ($null -eq $state -or $state.Phase -notin @('Installed', 'Repairing')) { throw 'Install Chrome Silent Debugger with -FullCoverage before enabling automatic repair.' }
+    if (-not [bool]$state.FullCoverage) { throw 'The installed state does not cover Chrome autorun. Reinstall with -FullCoverage before enabling the guardian.' }
+    Repair-Csd -ChromePath $ChromePath
+
+    $entry = Get-CsdGuardianEntryPath
+    $existing = Get-CsdGuardianTask
+    $existingWatcher = Get-CsdGuardianWatcherTask
+    if ($existing) {
+        $owned = @($existing.Actions) | Where-Object { $_.Arguments -like "*$entry*" }
+        if (-not $owned) { throw 'Refusing to replace an unrelated scheduled task with the guardian name.' }
+    }
+    if ($existingWatcher) {
+        $owned = @($existingWatcher.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" }
+        if (-not $owned) { throw 'Refusing to replace an unrelated registry watcher task.' }
+        if ($existingWatcher.State -eq 'Running') {
+            Stop-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName)
+        }
+    }
+    $dir = Split-Path -Parent $entry
+    $src = Split-Path -Parent $PSScriptRoot
+    New-Item -ItemType Directory -Path (Join-Path $dir 'src') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $src 'ChromeSilentDebugger.ps1') -Destination $entry -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ChromeSilentDebugger.psm1') -Destination (Join-Path $dir 'src\ChromeSilentDebugger.psm1') -Force
+
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $powershell = Join-Path $PSHOME 'powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $entry + '" repair')
+    $watchAction = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $entry + '" watch')
+    $triggers = @(
+        (New-ScheduledTaskTrigger -AtLogOn -User $user),
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 3650))
+    )
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName (Get-CsdGuardianTaskName) -Action $action -Trigger $triggers -Principal $principal -Settings $settings -Description 'Reapply silent Chrome debugging launch flags after Chrome rewrites startup entries. Does not restart browsers.' -Force | Out-Null
+    $watchSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -Action $watchAction -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) -Principal $principal -Settings $watchSettings -Description 'Event-driven Chrome autorun registry change monitor. Never closes or relaunches Chrome.' -Force | Out-Null
+    Start-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName)
+    Write-Host 'Chrome launch repair enabled (event-driven registry watcher plus one-minute recovery check; no browser restarts).'
+}
+
+function Remove-CsdGuardian {
+    $watcher = Get-CsdGuardianWatcherTask
+    if ($watcher) {
+        $entry = Get-CsdGuardianEntryPath
+        if (-not (@($watcher.Actions) | Where-Object { $_.Arguments -like "*$entry* watch*" })) { throw 'Registry watcher task is owned by another process. Refusing to remove it.' }
+        Stop-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName (Get-CsdGuardianWatcherTaskName) -Confirm:$false
+    }
+    $existing = Get-CsdGuardianTask
+    if ($existing) {
+        $entry = Get-CsdGuardianEntryPath
+        if (-not (@($existing.Actions) | Where-Object { $_.Arguments -like "*$entry*" })) { throw 'Guardian task name is owned by another task. Refusing to remove it.' }
+        Unregister-ScheduledTask -TaskName (Get-CsdGuardianTaskName) -Confirm:$false
+    }
+    $dir = Split-Path -Parent (Get-CsdGuardianEntryPath)
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    Write-Host 'Automatic repair disabled.'
 }
 
 function Ensure-CsdWindowApi {
@@ -523,9 +756,19 @@ function Get-CsdBrowserProcesses {
         if (-not $_.ExecutablePath) { return }
         if (-not(Test-CsdSamePath $_.ExecutablePath $ChromePath)) { return }
         if ($_.CommandLine -match '(?i)\s--type=') { return }
+        # Separate automation/browser instances may execute from the SAME
+        # chrome.exe. Never close a Playwright headless or pipe-debugging
+        # process when restarting the human's normal Chrome profile.
+        if (Test-CsdAutomationChromeCommand $_.CommandLine) { return }
         $out += $_
     }
     return $out
+}
+
+function Test-CsdAutomationChromeCommand {
+    param([AllowNull()][string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
+    return [regex]::IsMatch($CommandLine, '(?i)(?:^|\s)--(?:headless(?:=[^\s]+)?|remote-debugging-pipe)(?=\s|$)')
 }
 
 function Close-CsdChromeWindows {
@@ -567,16 +810,20 @@ function Show-CsdStatus {
     foreach ($path in (Get-CsdShortcutPaths -MachineScope:$MachineScope)) { try { $s = Get-CsdShortcut $path }catch { continue }; if (Test-CsdSamePath $s.TargetPath $ChromePath) { $rows.Add([pscustomobject]@{Surface = 'Shortcut'; Location = $path; Silent = (Test-CsdFlagPresent $s.Arguments) }) } }
     $handler = $script:UserHandlerKey; $u = Get-CsdRegValue -Hive CurrentUser -SubKey $handler; $e = if ($u.Exists) { $u }else { Get-CsdRegValue -Hive ClassesRoot -SubKey $script:MachineHandlerKey }; if ($e.Exists) { $rows.Add([pscustomobject]@{Surface = 'URL handler'; Location = 'ChromeHTML'; Silent = (Test-CsdFlagPresent $e.Value) }) }
     foreach ($r in (Get-CsdRunEntries)) { $rows.Add([pscustomobject]@{Surface = 'Startup'; Location = $r.Name; Silent = (Test-CsdFlagPresent $r.Value) }) }
-    $procs = @(Get-CsdBrowserProcesses $ChromePath); $running = $false; foreach ($p in $procs) { if (Test-CsdFlagPresent $p.CommandLine) { $running = $true } }
+    $procs = @(Get-CsdBrowserProcesses $ChromePath)
+    $unflagged = @($procs | Where-Object { -not (Test-CsdFlagPresent $_.CommandLine) })
+    $running = $procs.Count -gt 0 -and $unflagged.Count -eq 0
     $state = Get-CsdState
-    Write-Host "Chrome: $ChromePath"; Write-Host "Running browser process count: $($procs.Count)"; Write-Host "Running browser switch active: $running"; Write-Host "Managed state: $(if($state){$state.Phase}else{'none'})"
+    $guardian = Get-CsdGuardianTask
+    $watcher = Get-CsdGuardianWatcherTask
+    Write-Host "Chrome: $ChromePath"; Write-Host "Running browser process count: $($procs.Count)"; Write-Host "Running browser switch active on all processes: $running"; Write-Host "Existing browser processes needing restart: $($unflagged.Count)"; Write-Host "Managed state: $(if($state){$state.Phase}else{'none'})"; Write-Host "Auto-repair guardian: $(if($guardian){$guardian.State}else{'not installed'})"; Write-Host "Event-driven registry watcher: $(if($watcher){$watcher.State}else{'not installed'})"
     if ($rows.Count -gt 0) { $rows | Sort-Object Surface, Location | Format-Table Surface, Silent, Location -AutoSize }else { Write-Host 'No launch surfaces were found.' }
 }
 
 function Invoke-ChromeSilentDebugger {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
-        [ValidateSet('status', 'install', 'uninstall', 'restart')][string]$Action = 'status',
+        [ValidateSet('status', 'install', 'uninstall', 'restart', 'repair', 'watch', 'guardian-install', 'guardian-remove')][string]$Action = 'status',
         [string]$ChromePath,
         [switch]$MachineScope,
         [switch]$FullCoverage,
@@ -597,6 +844,10 @@ function Invoke-ChromeSilentDebugger {
         }
         'uninstall' { if ($PSCmdlet.ShouldProcess('managed launch surfaces', 'restore saved values')) { Uninstall-Csd -Force:$Force } }
         'restart' { if ($PSCmdlet.ShouldProcess('Google Chrome', 'gracefully restart with session restore')) { Restart-Csd -ChromePath $chrome -ShutdownTimeoutSeconds $ShutdownTimeoutSeconds -Force:$Force } }
+        'repair' { if ($PSCmdlet.ShouldProcess('managed Chrome launch surfaces', 'repair drift')) { Repair-Csd -ChromePath $chrome; Ensure-CsdRegistryWatcher } else { Repair-Csd -ChromePath $chrome -WhatIf } }
+        'watch' { if ($PSCmdlet.ShouldProcess('current-user Chrome autorun registration', 'watch registry changes')) { Watch-CsdChromeAutorun -ChromePath $chrome } }
+        'guardian-install' { if ($PSCmdlet.ShouldProcess('Windows Task Scheduler', 'enable recurring Chrome launch repair')) { Install-CsdGuardian -ChromePath $chrome } }
+        'guardian-remove' { if ($PSCmdlet.ShouldProcess('Windows Task Scheduler', 'remove recurring Chrome launch repair')) { Remove-CsdGuardian } }
     }
 }
 
@@ -621,6 +872,12 @@ if ($env:CSD_TEST_EXPORT_INTERNALS -eq '1') {
         'Restore-CsdMutation'
         'Get-CsdState'
         'Save-CsdState'
+        'Test-CsdAutomationChromeCommand'
+        'Find-CsdMutationIndex'
+        'Repair-Csd'
+        'Initialize-CsdRegistryNotifier'
+        'Register-CsdRegistryChange'
+        'Test-CsdChromeAutorunDrift'
     )
 }
 

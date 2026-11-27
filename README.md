@@ -86,7 +86,7 @@ This project uses a conservative default mode.
 
 The default `install` action changes only Chrome shortcuts for the current Windows user. It selects shortcuts whose target is the selected `chrome.exe`. It does not change Chrome app shortcuts. It does not change protocol handlers. It does not change shared shortcuts.
 
-`-FullCoverage` is optional. It can also change the current-user `ChromeHTML` URL handler and the Chrome auto-launch entry. Chrome can rewrite its auto-launch entry after Chrome starts. Use `status` to verify this surface after a Chrome update or restart.
+`-FullCoverage` is optional. It can also change the current-user `ChromeHTML` URL handler and the Chrome auto-launch entry. **Chrome can regenerate its auto-launch entry after an update or restart**. Install the optional [auto-repair guardian](#automatic-repair-after-chrome-updates) to reconcile those changes automatically instead of repeatedly uninstalling/reinstalling this tool.
 
 `-MachineScope` is also optional. It can change shared Chrome shortcuts. This option requires an elevated PowerShell session.
 
@@ -95,6 +95,8 @@ Every install uses a write-ahead recovery journal. The tool stores the exact val
 Uninstall is also drift-safe. It restores a value only when that value still matches the value that this tool installed. If another program changed the value later, uninstall leaves that value alone. `-Force` can override this protection.
 
 The restart action does not force-kill Chrome by default. It asks Chrome windows to close normally. It waits for Chrome to exit. If Chrome does not exit, the action stops and reports the problem. `-Force` is available, but it can lose unsaved browser state.
+
+The restart operation excludes separate headless and remote-debugging-pipe Chrome instances, even when they execute the same `chrome.exe`. Chrome background mode may still keep the ordinary browser process alive after visible windows close. When that happens, exit Chrome from its notification-area icon before restarting; do not force-terminate unrelated browser automation sessions.
 
 ```mermaid
 flowchart TD
@@ -180,6 +182,47 @@ Add `-MachineScope` if you also want shared shortcuts.
 
 Run this command from an elevated PowerShell session.
 
+## Automatic repair after Chrome updates
+
+The original installer changes Chrome's launch surfaces **once**. Chrome owns its `GoogleChromeAutoLaunch_*` registry values and may replace them after an upgrade. A patched shortcut alone does not help if Chrome has already launched in the background from that unpatched registry entry.
+
+For installations that use Chrome background mode or browser-agent extensions, use full coverage and enable the Windows Task Scheduler guardian:
+
+```powershell
+.\ChromeSilentDebugger.ps1 install -FullCoverage
+.\ChromeSilentDebugger.ps1 guardian-install
+.\ChromeSilentDebugger.ps1 status
+```
+
+If the tool already has an installed state, **do not reinstall**. Use `repair`, then `guardian-install`:
+
+```powershell
+.\ChromeSilentDebugger.ps1 repair -WhatIf
+.\ChromeSilentDebugger.ps1 repair
+.\ChromeSilentDebugger.ps1 guardian-install
+```
+
+The guardian installs two current-user scheduled tasks:
+
+- **Chrome Silent Debugger - Registry Watch** stays active while the user is signed in. It uses Windows registry change notifications to detect rewrites of Chrome's `GoogleChromeAutoLaunch_*` registration promptly, instead of waiting for the next minute-based check.
+- **Chrome Silent Debugger - Auto Repair** runs at sign-in and once per minute as a recovery fallback. It also catches shortcuts and URL handlers that Windows notifications do not cover.
+
+If the watcher stops unexpectedly, the periodic task also checks its state and restarts it. A watcher deliberately disabled in Task Scheduler is left disabled.
+
+Both tasks invoke an installed copy at `%LOCALAPPDATA%\ChromeSilentDebugger\guardian\ChromeSilentDebugger.ps1` and do not depend on the Git checkout. The registry watcher uses one idle PowerShell process while logged in. Neither task closes or launches Chrome.
+
+Each run checks the existing managed launch surfaces and repairs drift **only if needed**. It recognizes regenerated `GoogleChromeAutoLaunch_*` value names, preserves Chrome's other launch arguments, updates the rollback journal to the current unmodified command, and refuses to touch launch commands that target a different executable. It never creates a missing Chrome autorun entry and never forcibly restarts a running browser.
+
+**Limits:** Windows registry notifications make update-time repair faster but do not make process creation atomic with registry repair. A rewrite followed by an immediate Chrome launch can still win a small race. Sign-in task ordering is not guaranteed, and Chrome may already be running before either task starts. No launch-time argument can be added retroactively to that browser process. The affected process needs a normal Chrome restart to pick up the flag. Eligible enterprise policy-installed extensions can avoid the banner without a startup flag, but Chrome restricts off-store force-installs on unmanaged Windows computers. This tool does not alter enterprise policies, Chrome binaries, browser profiles, or Chrome update settings.
+
+To disable automatic repair without undoing the launch flags:
+
+```powershell
+.\ChromeSilentDebugger.ps1 guardian-remove
+```
+
+Before a full uninstall, remove the guardian first. This stops and unregisters both tasks and prevents a scheduled repair from racing the restore operation. The private installed script copy is deleted, while the journal remains for the uninstall.
+
 ## Commands
 
 | Command | Purpose |
@@ -188,6 +231,9 @@ Run this command from an elevated PowerShell session.
 | `install` | Add the silent-debugger switch to the selected launch surfaces. |
 | `uninstall` | Restore values that are still owned by this install. |
 | `restart` | Ask Chrome to close normally, then start it with session restore and the silent-debugger switch. |
+| `repair` | Reconcile installed launch surfaces that Chrome has overwritten; can be previewed with `-WhatIf`. |
+| `guardian-install` | Register auto-repair at sign-in and once per minute; repair immediately. |
+| `guardian-remove` | Unregister the repair task and remove its installed copy of the script. |
 
 Useful options:
 
@@ -202,9 +248,10 @@ Useful options:
 
 ## Uninstall
 
-Run the normal uninstall first.
+Remove the guardian (when installed), then uninstall.
 
 ```powershell
+.\ChromeSilentDebugger.ps1 guardian-remove
 .\ChromeSilentDebugger.ps1 uninstall
 ```
 
@@ -230,7 +277,7 @@ The journal contains the exact before and after values for each managed surface.
 
 The test suite has unit tests and isolated Windows integration tests. It does not modify a real Chrome registry key during the test run.
 
-The suite tests flag parsing, command-line parsing, idempotence, shortcut I/O, and registry I/O. It also tests compare-before-write checks, rollback, drift-safe uninstall behavior, the state journal, and `-WhatIf` behavior.
+The suite tests flag parsing, command-line parsing, idempotence, shortcut I/O, and registry I/O. It also tests compare-before-write checks, rollback, drift-safe uninstall behavior, the state journal, `-WhatIf`, Chrome overwriting autorun arguments, regenerated autorun identifiers, updated argument preservation, and repeated auto-repair.
 
 Run the suite with PowerShell 7:
 
